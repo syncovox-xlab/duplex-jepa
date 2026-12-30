@@ -1,0 +1,63 @@
+# Duplex-JEPA v0.1.0 — 300M Pretraining Configuration
+# Supply local paths via environment variables at runtime.
+
+model_preset: "300m_base"
+n_mels: 128
+sample_rate: 16000
+chunk_frames_80ms: 2
+left_window_80ms: 75
+
+use_fast_branch: true
+fast_dim: 256
+
+d_model: 1024
+num_layers: 24
+num_heads: 16
+ffn_dim: 4096
+dropout: 0.05
+
+events_dim: 768
+other_dim: 512
+spk_embed_dim: 192
+spk_layers: [0, 4, 8]
+echo_layers: [2, 4]
+echo_window_80ms: 4
+action_dim: 256
+
+use_slow_branch: true
+slow_stride_80ms: 16
+slow_dim: 512
+slow_layers: 2
+slow_heads: 8
+slow_window_steps: 48
+
+pred_dim: 512
+pred_layers: 4
+pred_heads: 8
+pred_horizons_80ms: [4, 8, 16]
+num_hypotheses: 4
+vap_num_classes: 256
+
+teacher_mode: "frozen_ema"
+action_mode: "full"
+future_mode: "wta_vap"
+indep_mode: "hsic"
+
+lambda_future: 0.5
+lambda_vap: 0.3
+lambda_reg: 0.1
+lambda_indep: 0.05
+
+ema_momentum_start: 0.996
+ema_momentum_end: 0.9995
+
+batch_size: 8
+lr: 2.0e-4
+weight_decay: 0.05
+max_steps: 50000
+warmup_steps: 2000
+grad_clip: 1.0
+
+data_dir: "${DUPLEX_JEPA_DATA_DIR}"
+init_ckpt: "${INIT_ENCODER_CKPT}"
+out_dir: "${DUPLEX_JEPA_OUT_DIR}"

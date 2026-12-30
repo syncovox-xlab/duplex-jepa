@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Deep Learning & Data Artifacts
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.wav
+*.flac
+*.mp3
+*.pcm
+*.tar
+*.tar.gz
+*.h5
+*.parquet
+data/
+datasets/
+checkpoints/
+runs/
+outputs/
+wandb/
+logs/
+*.log
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
