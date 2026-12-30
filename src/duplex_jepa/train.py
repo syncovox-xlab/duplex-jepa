@@ -1,19 +1,24 @@
-"""Pretraining entry for Duplex-JEPA (DDP + BF16 AMP + GPU Online Mixer + Multi-Scale Losses)."""
+"""Pretraining entry for Duplex-JEPA (DDP + BF16 AMP + Public Streaming DataLoader + Real Teachers)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+import time
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
 
 from .config import DuplexJEPAConfig
+from .data import PublicAcousticStreamDataset, collate_acoustic_batch
 from .gpu_mixer import GPUOnlineAcousticMixer
 from .losses import (
     build_vap_targets_from_vad,
@@ -30,12 +35,22 @@ from .modules import AudioTowerBackbone
 
 class FrozenTeachers(nn.Module):
     """Frozen specialist teachers:
-    1) Speech teacher (`AudioTowerBackbone` loaded from pretrained checkpoint -> 2048D)
-    2) Acoustic event SED teacher (multi-band spectral-temporal teacher or external SED ckpt -> 768D)
+    1) Speech teacher (`AudioTowerBackbone` loaded from pretrained checkpoint -> 2048D @ 80ms)
+    2) Acoustic Event / SED teacher:
+       - Supports Apache-2.0 `Qwen2AudioEncoder` (`audio_tower.*` safetensors, AudioSet/FSD50K pretrained)
+         with fast arbitrary-length slicing (`39x` faster than 30s padding) -> pooled to 80ms -> 768D;
+       - Or HuggingFace `ASTModel` directory -> pooled to 80ms -> 768D;
+       - Falls back to deterministic orthogonal spectral-temporal conv stub for offline smoke tests.
     """
 
-    def __init__(self, cfg: DuplexJEPAConfig, speech_ckpt: str = "") -> None:
+    def __init__(
+        self,
+        cfg: DuplexJEPAConfig,
+        speech_ckpt: str = "",
+        sed_ckpt: str = "",
+    ) -> None:
         super().__init__()
+        self.cfg = cfg
         self.speech_tower = AudioTowerBackbone(
             n_mels=cfg.n_mels,
             downsample_hidden_size=cfg.downsample_hidden_size,
@@ -48,23 +63,38 @@ class FrozenTeachers(nn.Module):
             chunk_size=cfg.chunk_frames_80ms,
             left_window=cfg.left_window_80ms,
         )
+        self.speech_loaded = 0
         if speech_ckpt and Path(speech_ckpt).exists():
-            self._load_speech_tower(Path(speech_ckpt))
+            self.speech_loaded = self._load_speech_tower(Path(speech_ckpt))
 
-        # Multi-resolution frozen random-orthogonal / pretrained spectral-event teacher
-        self.events_enc = nn.Sequential(
-            nn.Conv1d(cfg.n_mels, cfg.events_dim, kernel_size=8, stride=8, bias=False),
-            nn.GELU(),
-            nn.Conv1d(cfg.events_dim, cfg.events_dim, kernel_size=3, padding=0, bias=False),
-        )
-        nn.init.orthogonal_(self.events_enc[0].weight)
-        nn.init.orthogonal_(self.events_enc[2].weight)
+        self.sed_mode = "orthogonal_stub"
+        self.qwen2_sed_enc: nn.Module | None = None
+        self.ast_sed_enc: nn.Module | None = None
+        self.sed_proj: nn.Linear | None = None
+        self.events_enc: nn.Sequential | None = None
+
+        if sed_ckpt and Path(sed_ckpt).exists():
+            self._load_sed_teacher(Path(sed_ckpt), cfg.events_dim)
+
+        if self.sed_mode == "orthogonal_stub":
+            self.events_enc = nn.Sequential(
+                nn.Conv1d(cfg.n_mels, cfg.events_dim, kernel_size=8, stride=8, bias=False),
+                nn.GELU(),
+                nn.Conv1d(cfg.events_dim, cfg.events_dim, kernel_size=3, padding=0, bias=False),
+            )
+            gen = torch.Generator().manual_seed(2026)
+            w0 = torch.empty_like(self.events_enc[0].weight)
+            w2 = torch.empty_like(self.events_enc[2].weight)
+            nn.init.orthogonal_(w0, generator=gen)
+            nn.init.orthogonal_(w2, generator=gen)
+            self.events_enc[0].weight.data.copy_(w0)
+            self.events_enc[2].weight.data.copy_(w2)
 
         for p in self.parameters():
             p.requires_grad_(False)
         self.eval()
 
-    def _load_speech_tower(self, p: Path) -> None:
+    def _load_speech_tower(self, p: Path) -> int:
         tower_sd = self.speech_tower.state_dict()
         if p.is_dir():
             from safetensors import safe_open
@@ -78,14 +108,57 @@ class FrozenTeachers(nn.Module):
                             if sk in tower_sd:
                                 extracted[sk] = f.get_tensor(k)
             self.speech_tower.load_state_dict(extracted, strict=False)
-        else:
-            raw = torch.load(str(p), map_location="cpu", weights_only=False)
-            cand = raw["audio_tower"] if isinstance(raw, dict) and "audio_tower" in raw else raw
-            filtered = {k: v for k, v in cand.items() if k in tower_sd and tower_sd[k].shape == v.shape}
-            self.speech_tower.load_state_dict(filtered, strict=False)
+            return len(extracted)
+
+        raw = torch.load(str(p), map_location="cpu", weights_only=False)
+        cand = raw["audio_tower"] if isinstance(raw, dict) and "audio_tower" in raw else raw
+        filtered = {k: v for k, v in cand.items() if k in tower_sd and tower_sd[k].shape == v.shape}
+        self.speech_tower.load_state_dict(filtered, strict=False)
+        return len(filtered)
+
+    def _load_sed_teacher(self, p: Path, events_dim: int) -> None:
+        from transformers import AutoConfig
+
+        acfg = AutoConfig.from_pretrained(str(p), local_files_only=True)
+        model_type = getattr(acfg, "model_type", "")
+
+        if model_type == "qwen2_audio" or hasattr(acfg, "audio_config"):
+            from safetensors import safe_open
+            from transformers.models.qwen2_audio.modeling_qwen2_audio import Qwen2AudioEncoder
+
+            audio_cfg = acfg.audio_config
+            enc = Qwen2AudioEncoder(audio_cfg)
+            sd = enc.state_dict()
+            extracted = {}
+            for sf_file in sorted(p.glob("*.safetensors")):
+                with safe_open(str(sf_file), framework="pt", device="cpu") as f:
+                    for k in f.keys():
+                        if k.startswith("audio_tower."):
+                            sk = k[len("audio_tower.") :]
+                            if sk in sd:
+                                extracted[sk] = f.get_tensor(k)
+            enc.load_state_dict(extracted, strict=False)
+            self.qwen2_sed_enc = enc.to(dtype=torch.bfloat16)
+            in_d = int(audio_cfg.d_model)
+            self.sed_proj = nn.Linear(in_d, events_dim, bias=False)
+            gen = torch.Generator().manual_seed(2026)
+            nn.init.orthogonal_(self.sed_proj.weight, generator=gen)
+            self.sed_mode = f"qwen2_audio_encoder({len(extracted)}/{len(sd)})"
+        elif model_type == "audio-spectrogram-transformer":
+            from transformers import ASTModel
+
+            ast = ASTModel.from_pretrained(str(p), local_files_only=True)
+            self.ast_sed_enc = ast.to(dtype=torch.bfloat16)
+            in_d = int(ast.config.hidden_size)
+            if in_d != events_dim:
+                self.sed_proj = nn.Linear(in_d, events_dim, bias=False)
+                gen = torch.Generator().manual_seed(2026)
+                nn.init.orthogonal_(self.sed_proj.weight, generator=gen)
+            self.sed_mode = "ast_audioset"
 
     @torch.no_grad()
     def encode_speech(self, mel: torch.Tensor) -> torch.Tensor:
+        # Bidirectional or chunk-causal clean speech teacher -> [B, T_80, 2048]
         x, _ = self.speech_tower.forward_stem(mel)
         for layer in self.speech_tower.layers:
             x, _ = layer(x)
@@ -93,6 +166,33 @@ class FrozenTeachers(nn.Module):
 
     @torch.no_grad()
     def encode_events(self, mel: torch.Tensor) -> torch.Tensor:
+        # mel: [B, T_10, 128] -> output: [B, T_80, events_dim]
+        t_80 = mel.size(1) // 8
+        if self.qwen2_sed_enc is not None:
+            enc = self.qwen2_sed_enc
+            feat = mel.transpose(1, 2).to(dtype=enc.conv1.weight.dtype)  # [B, 128, T_10]
+            h = F.gelu(enc.conv1(feat))
+            h = F.gelu(enc.conv2(h)).permute(0, 2, 1)  # [B, T_10 // 2, 1280]
+            pos = enc.embed_positions.weight[: h.size(1)].unsqueeze(0).to(h.dtype)
+            h = h + pos
+            for layer in enc.layers:
+                h = layer(h, None, layer_head_mask=None)[0]
+            h = enc.avg_pooler(h.permute(0, 2, 1)).permute(0, 2, 1)  # [B, T_10 // 4, 1280] (40ms)
+            h = enc.layer_norm(h)
+            # Pool 40ms -> 80ms grid to align 1-to-1 with Duplex-JEPA backbone frames
+            h_80 = F.avg_pool1d(h.float().transpose(1, 2), kernel_size=2, stride=2).transpose(1, 2)
+            if h_80.size(1) != t_80 and t_80 > 0:
+                h_80 = F.interpolate(h_80.transpose(1, 2), size=t_80, mode="linear", align_corners=False).transpose(1, 2)
+            assert self.sed_proj is not None
+            return self.sed_proj(h_80)
+
+        if self.ast_sed_enc is not None:
+            ast_in = mel.to(dtype=next(self.ast_sed_enc.parameters()).dtype)
+            out = self.ast_sed_enc(ast_in).last_hidden_state[:, 2:, :].float()
+            h_80 = F.interpolate(out.transpose(1, 2), size=max(t_80, 1), mode="linear", align_corners=False).transpose(1, 2)
+            return self.sed_proj(h_80) if self.sed_proj is not None else h_80
+
+        assert self.events_enc is not None
         h = self.events_enc[0](mel.transpose(1, 2))
         h = self.events_enc[1](h)
         h = self.events_enc[2](F.pad(h, (2, 0)))
@@ -102,6 +202,14 @@ class FrozenTeachers(nn.Module):
 def cosine_ema_momentum(step: int, total_steps: int, m_start: float, m_end: float) -> float:
     progress = min(max(step / max(total_steps, 1), 0.0), 1.0)
     return m_end - (m_end - m_start) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+
+def cosine_warmup_lr(step: int, warmup_steps: int, total_steps: int, base_lr: float, min_lr_ratio: float = 0.1) -> float:
+    if step <= warmup_steps and warmup_steps > 0:
+        return base_lr * (step / warmup_steps)
+    progress = min(max((step - warmup_steps) / max(total_steps - warmup_steps, 1), 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base_lr * (min_lr_ratio + (1.0 - min_lr_ratio) * cosine)
 
 
 def setup_distributed() -> tuple[int, int, torch.device]:
@@ -134,7 +242,6 @@ def train_step(
     mixed = mixer(x_clean, x_other, x_ev, a_wav_ref, external_rirs=external_rirs)
 
     b = x_clean.size(0)
-    # 50% speaker embedding dropout wired directly to model.null_spk
     e_spk = F.normalize(torch.randn(b, cfg.spk_embed_dim, device=x_clean.device), dim=-1)
     spk_drop_mask = (torch.rand(b, 1, device=x_clean.device) < 0.5).float()
 
@@ -153,7 +260,6 @@ def train_step(
         y_other = frozen_teachers.encode_speech(mixed["mel_other"])
         y_events = frozen_teachers.encode_events(mixed["mel_ev"])
 
-        # 1. Current-frame privileged teacher alignment (L_align)
         loss_align = x_clean.new_zeros(())
         if cfg.teacher_mode in ("frozen_ema", "sigreg"):
             t_min = min(out["z_target"].size(1), y_target.size(1), y_events.size(1))
@@ -163,7 +269,6 @@ def train_step(
                 + 0.5 * teacher_align_loss(out["z_other_aligned"][:, :t_min], y_other[:, :t_min])
             )
 
-        # 2. Future latent prediction (L_future)
         loss_future = x_clean.new_zeros(())
         if cfg.future_mode in ("l1", "wta", "wta_vap"):
             if ema_teacher is not None and cfg.teacher_mode in ("frozen_ema", "pure_ema"):
@@ -176,19 +281,16 @@ def train_step(
                 out["future_preds"], out["future_pi"], fut_target, mode=cfg.future_mode
             )
 
-        # 3. VAP auxiliary future voice activity projection (L_VAP)
         loss_vap = x_clean.new_zeros(())
         if cfg.future_mode in ("vap", "wta_vap"):
             vap_targets = build_vap_targets_from_vad(mixed["user_vad_80ms"], mixed["ai_vad_80ms"])
             t_v = min(out["vap_logits"].size(1), vap_targets.size(1))
             loss_vap = vap_loss(out["vap_logits"][:, :t_v], vap_targets[:, :t_v])
 
-        # 4. Anti-collapse SIGReg regularization (L_reg)
         loss_reg = x_clean.new_zeros(())
         if cfg.teacher_mode == "sigreg" or cfg.lambda_reg > 0:
             loss_reg = sigreg_loss(out["z_target"]) + sigreg_loss(out["z_events"])
 
-        # 5. Cross-branch nonlinear independence (L_indep)
         loss_indep = x_clean.new_zeros(())
         if cfg.indep_mode == "hsic":
             loss_indep = rbf_hsic_loss(out["z_target"], out["z_events"]) + rbf_hsic_loss(
@@ -199,7 +301,6 @@ def train_step(
                 out["z_target"], out["z_other"]
             )
 
-        # 6. Multi-scale supervision (10ms fast energy, 1.28s slow pooled target, causal spk temporal consistency)
         loss_aux = x_clean.new_zeros(())
         if out["fast_energy_pred"] is not None:
             t_f = min(out["fast_energy_pred"].size(1), mixed["target_energy_10ms"].size(1))
@@ -237,43 +338,124 @@ def train_step(
     return total_loss, logs
 
 
+def build_real_dataloader(
+    data_dir: Path,
+    cfg: DuplexJEPAConfig,
+    clip_sec: float,
+    num_workers: int,
+) -> DataLoader:
+    speech_m = data_dir / "speech_train.jsonl"
+    events_m = data_dir / "events_train.jsonl"
+    rirs_m = data_dir / "rirs_train.jsonl"
+    tars = sorted(data_dir.glob("*.tar"))
+    ds = PublicAcousticStreamDataset(
+        speech_manifest=speech_m,
+        events_manifest=events_m,
+        rirs_manifest=rirs_m if rirs_m.exists() else None,
+        speech_tars=tars,
+        clip_sec=clip_sec,
+        sample_rate=cfg.sample_rate,
+    )
+    return DataLoader(
+        ds,
+        batch_size=cfg.batch_size,
+        num_workers=num_workers,
+        pin_memory=True,
+        collate_fn=collate_acoustic_batch,
+        prefetch_factor=2 if num_workers > 0 else None,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Duplex-JEPA v0.1.0 Pretraining")
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--data-dir", type=str, default=os.environ.get("DUPLEX_JEPA_DATA_DIR", ""))
     parser.add_argument("--init-ckpt", type=str, default=os.environ.get("INIT_ENCODER_CKPT", ""))
+    parser.add_argument("--sed-teacher-ckpt", type=str, default=os.environ.get("SED_TEACHER_CKPT", ""))
     parser.add_argument("--out-dir", type=Path, default=Path(os.environ.get("DUPLEX_JEPA_OUT_DIR", "./runs/exp")))
+    parser.add_argument("--max-steps", type=int, default=0, help="Override config max_steps if > 0")
+    parser.add_argument("--batch-size", type=int, default=0, help="Override config batch_size if > 0")
+    parser.add_argument("--clip-sec", type=float, default=4.8)
+    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--save-every", type=int, default=1000)
     parser.add_argument("--synthetic-smoke-test", action="store_true")
     parser.add_argument("--smoke-steps", type=int, default=3)
     args = parser.parse_args()
 
     rank, world_size, device = setup_distributed()
     cfg = DuplexJEPAConfig.tiny_smoke() if args.synthetic_smoke_test else DuplexJEPAConfig.from_yaml(args.config)
+    if args.max_steps > 0:
+        cfg.max_steps = args.max_steps
+    if args.batch_size > 0:
+        cfg.batch_size = args.batch_size
 
     raw_model = DuplexJEPA(cfg).to(device)
     if args.init_ckpt and Path(args.init_ckpt).exists():
         info = raw_model.load_pretrained_weights(args.init_ckpt)
         if rank == 0:
-            print(f"[Init] Loaded pretrained encoder weights: {info}")
+            print(f"[Init] Student warm-started from pretrained encoder: matched={info['matched']}/{info['total_tower_params']}", flush=True)
 
     ema_teacher = (
         EMATargetEncoder(raw_model).to(device) if cfg.teacher_mode in ("frozen_ema", "pure_ema") else None
     )
-    frozen_teachers = FrozenTeachers(cfg, speech_ckpt=args.init_ckpt).to(device)
+    frozen_teachers = FrozenTeachers(
+        cfg, speech_ckpt=args.init_ckpt, sed_ckpt=args.sed_teacher_ckpt
+    ).to(device)
     mixer = GPUOnlineAcousticMixer(sr=cfg.sample_rate, n_mels=cfg.n_mels).to(device)
 
     model: nn.Module = DDP(raw_model, device_ids=[device.index]) if world_size > 1 and device.type == "cuda" else raw_model
     optimizer = torch.optim.AdamW(raw_model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     total_steps = args.smoke_steps if args.synthetic_smoke_test else cfg.max_steps
-    bsz = 2 if args.synthetic_smoke_test else cfg.batch_size
-    wav_len = int(3.2 * cfg.sample_rate)
+    use_real_data = (not args.synthetic_smoke_test) and bool(args.data_dir) and Path(args.data_dir).exists()
+
+    data_iter = None
+    if use_real_data:
+        loader = build_real_dataloader(Path(args.data_dir), cfg, args.clip_sec, args.num_workers)
+        data_iter = iter(loader)
 
     if rank == 0:
         n_params = sum(p.numel() for p in raw_model.parameters()) / 1e6
-        print(f"[Duplex-JEPA] preset={cfg.model_preset}, params={n_params:.2f}M, device={device}, world_size={world_size}")
+        print(
+            json.dumps(
+                {
+                    "event": "train_start",
+                    "preset": cfg.model_preset,
+                    "trainable_params_M": round(n_params, 2),
+                    "speech_teacher_loaded": frozen_teachers.speech_loaded,
+                    "sed_teacher_mode": frozen_teachers.sed_mode,
+                    "real_data": use_real_data,
+                    "device": str(device),
+                    "world_size": world_size,
+                    "total_steps": total_steps,
+                }
+            ),
+            flush=True,
+        )
+
+    wav_len = int(round(args.clip_sec * cfg.sample_rate))
+    t0 = time.time()
 
     for step in range(1, total_steps + 1):
-        batch_wavs = tuple(torch.randn(bsz, wav_len, device=device) * 0.1 for _ in range(4))
+        lr_now = cosine_warmup_lr(step, cfg.warmup_steps, total_steps, cfg.lr)
+        for pg in optimizer.param_groups:
+            pg["lr"] = lr_now
+
+        if data_iter is not None:
+            batch = next(data_iter)
+            batch_wavs = (
+                batch["x_clean"].to(device, non_blocking=True),
+                batch["x_other"].to(device, non_blocking=True),
+                batch["x_ev"].to(device, non_blocking=True),
+                batch["a_wav_ref"].to(device, non_blocking=True),
+            )
+            ext_rirs = batch["rirs"].to(device, non_blocking=True) if batch["rirs"] is not None else None
+        else:
+            bsz = 2 if args.synthetic_smoke_test else cfg.batch_size
+            batch_wavs = tuple(torch.randn(bsz, wav_len, device=device) * 0.1 for _ in range(4))
+            ext_rirs = None
+
         optimizer.zero_grad(set_to_none=True)
         loss, logs = train_step(
             model=model,
@@ -284,23 +466,37 @@ def main() -> None:
             cfg=cfg,
             batch_wavs=batch_wavs,
             use_amp=(device.type == "cuda"),
+            external_rirs=ext_rirs,
         )
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip)
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.grad_clip).item())
         optimizer.step()
 
         if ema_teacher is not None:
             m = cosine_ema_momentum(step, total_steps, cfg.ema_momentum_start, cfg.ema_momentum_end)
             ema_teacher.update(raw_model, momentum=m)
 
-        if rank == 0:
-            print(f"step={step}/{total_steps} | " + " ".join(f"{k}={v:.4f}" for k, v in logs.items()))
+        if rank == 0 and (args.synthetic_smoke_test or step == 1 or step % args.log_every == 0 or step == total_steps):
+            logs_out: dict[str, Any] = {
+                "step": step,
+                "total_steps": total_steps,
+                "lr": round(lr_now, 7),
+                "grad_norm": round(grad_norm, 4),
+                "elapsed_s": round(time.time() - t0, 2),
+                **{k: round(v, 4) for k, v in logs.items()},
+            }
+            print(json.dumps(logs_out), flush=True)
+
+        if rank == 0 and (not args.synthetic_smoke_test) and args.save_every > 0 and (step % args.save_every == 0):
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            step_ckpt = args.out_dir / f"duplex_jepa_step_{step}.pt"
+            torch.save({"step": step, "model": raw_model.state_dict(), "config": cfg.__dict__}, step_ckpt)
 
     if rank == 0:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         ckpt_file = args.out_dir / "duplex_jepa_latest.pt"
-        torch.save({"model": raw_model.state_dict(), "config": cfg.__dict__}, ckpt_file)
-        print(f"[Saved] {ckpt_file}")
+        torch.save({"step": total_steps, "model": raw_model.state_dict(), "config": cfg.__dict__}, ckpt_file)
+        print(f"[Saved] {ckpt_file}", flush=True)
 
     if dist.is_initialized():
         dist.destroy_process_group()

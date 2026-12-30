@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Generic multi-GPU DDP launcher for Duplex-JEPA (v0.1.0).
+# Supply local paths via environment variables (do not hardcode private paths).
+#
 # Example:
-#   export DUPLEX_JEPA_DATA_DIR=/path/to/public_data
+#   export DUPLEX_JEPA_DATA_DIR=./data/public_manifests
+#   export INIT_ENCODER_CKPT=/path/to/pretrained_speech_model
+#   export SED_TEACHER_CKPT=/path/to/pretrained_sed_model
 #   export DUPLEX_JEPA_OUT_DIR=./runs/exp_300m
-#   export INIT_ENCODER_CKPT=/path/to/pretrained_causal_enc.pt
 #   bash scripts/launch_ddp.sh 8 configs/duplex_jepa_300m.yaml
 
 set -euo pipefail
