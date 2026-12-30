@@ -1,4 +1,4 @@
-"""Strictly causal 160ms streaming inference prototype + Tier B LLM Context Adapter."""
+"""Strictly causal 160ms streaming inference + sparse LLM Context Adapter."""
 
 from __future__ import annotations
 
@@ -35,8 +35,7 @@ class TierBContextCard:
 
 def vap_probs_to_user_bargein(vap_logits: torch.Tensor) -> torch.Tensor:
     """Aggregate 256-class VAP distribution into P(user speaks in next 0-560ms)."""
-    probs = torch.softmax(vap_logits, dim=-1)  # [..., 256]
-    # Bits 0 and 1 represent user activity in windows 0-160ms and 160-560ms
+    probs = torch.softmax(vap_logits.float(), dim=-1)
     cls_ids = torch.arange(256, device=vap_logits.device)
     user_soon_mask = ((cls_ids & 0b00000011) != 0).float()
     return (probs * user_soon_mask).sum(dim=-1)
@@ -52,26 +51,28 @@ def run_streaming_demo(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = DuplexJEPA(cfg).to(device).eval()
     if ckpt_path is not None and ckpt_path.exists():
-        state = torch.load(ckpt_path, map_location=device, weights_only=True)
-        model.load_state_dict(state["model"] if "model" in state else state, strict=False)
+        model.load_pretrained_weights(ckpt_path)
 
-    kv_caches = None
+    state = None
     last_alert = False
     outputs: list[dict[str, object]] = []
 
-    # 160ms chunk = 16 frames @ 10ms = 2 frames @ 80ms
     for c in range(num_chunks):
         mel_chunk = torch.randn(1, 16, cfg.n_mels, device=device)
         mel_tts_chunk = torch.randn(1, 16, cfg.n_mels, device=device) * 0.2
-        a_sem_chunk = torch.tensor([[[1.0, c / max(num_chunks, 1), 1.0 - c / max(num_chunks, 1), 0.0]]] * 2, device=device).transpose(0, 1)
+        prog = c / max(num_chunks, 1)
+        a_sem_chunk = torch.tensor(
+            [[[1.0, prog, 1.0 - prog, 0.0], [1.0, prog, 1.0 - prog, 0.0]]],
+            device=device,
+        )
 
         out = model.stream_step(
             mel_chunk_10ms=mel_chunk,
             mel_tts_chunk_10ms=mel_tts_chunk,
             a_sem_chunk=a_sem_chunk,
-            kv_caches=kv_caches,
+            state=state,
         )
-        kv_caches = out["kv_caches"]
+        state = out["stream_state"]
 
         p_barge = float(vap_probs_to_user_bargein(out["vap_logits"])[0, -1].item())
         alert = p_barge >= bargein_threshold
@@ -83,7 +84,6 @@ def run_streaming_demo(
             event_energy=float(out["z_events"].norm(dim=-1).mean().item()),
         )
 
-        # Delta-only emission rule for Tier B LLM Context Adapter
         emitted_tag = card.to_xml_tag() if (c == 0 or alert != last_alert) else None
         last_alert = alert
 

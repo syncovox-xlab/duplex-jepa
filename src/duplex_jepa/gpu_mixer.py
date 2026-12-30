@@ -1,30 +1,59 @@
-"""GPU-accelerated batch physical-acoustics online mixer.
+"""GPU-accelerated batch physical-acoustics online mixer + exact causal 128-Mel frontend.
 
-Eliminates CPU RIR-convolution and mixing bottlenecks by executing batched FFTConv,
-loudspeaker nonlinear echo simulation, and SNR-controlled mixing directly on GPU.
-Strictly enforces design specificationtarget disambiguation:
-  - Target speaker: near-field, higher SNR
-  - Interfering speaker (x_other): far-field RIR, lower SNR (0 to +6 dB target-over-other)
-  - Echo (a_wav): random delay jitter (10-150 ms) + tanh soft-clipping + RIR
+Matches the exact causal STFT & Slaney 128-Mel filterbank specification (n_fft=400, hop=160,
+log10 dynamic-range floor [-7.0, +3.0], (x + 4)/4 normalization) required by the 300M
+pretrained audio encoder, with zero future lookahead.
 """
 
 from __future__ import annotations
 
+import math
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-def gpu_fft_convolve(wav: torch.Tensor, rir: torch.Tensor) -> torch.Tensor:
-    """Batched GPU FFT convolution aligned to RIR direct-path peak.
+def build_slaney_mel_filters(sr: int = 16000, n_fft: int = 400, n_mels: int = 128) -> torch.Tensor:
+    """Return exact Whisper/librosa Slaney-normalized Mel filterbank [n_mels, n_fft // 2 + 1]."""
+    n_freqs = n_fft // 2 + 1
+    fft_freqs = np.linspace(0.0, sr / 2.0, n_freqs)
+    f_min = 0.0
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = (min_log_hz - f_min) / f_sp
+    logstep = math.log(6.4) / 27.0
 
-    Args:
-        wav: [B, T]
-        rir: [B, L]
-    Returns:
-        convolved: [B, T]
-    """
-    b, t = wav.shape
+    def hz_to_mel(f: np.ndarray | float) -> np.ndarray:
+        arr = np.asarray(f, dtype=np.float64)
+        m = (arr - f_min) / f_sp
+        mask = arr >= min_log_hz
+        return np.where(mask, min_log_mel + np.log(np.maximum(arr, 1e-10) / min_log_hz) / logstep, m)
+
+    def mel_to_hz(m: np.ndarray) -> np.ndarray:
+        arr = np.asarray(m, dtype=np.float64)
+        f = f_min + f_sp * arr
+        mask = arr >= min_log_mel
+        return np.where(mask, min_log_hz * np.exp(logstep * (arr - min_log_mel)), f)
+
+    mels = np.linspace(hz_to_mel(0.0), hz_to_mel(sr / 2.0), n_mels + 2)
+    mel_f = mel_to_hz(mels)
+    fdiff = np.diff(mel_f)
+    ramps = np.subtract.outer(mel_f, fft_freqs)
+
+    weights = np.zeros((n_mels, n_freqs), dtype=np.float64)
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels])
+    weights *= enorm[:, np.newaxis]
+    return torch.from_numpy(weights.astype(np.float32))
+
+
+def gpu_fft_convolve(wav: torch.Tensor, rir: torch.Tensor) -> torch.Tensor:
+    """Batched GPU FFT convolution aligned to sample 0 (direct-path peak)."""
+    _, t = wav.shape
     l = rir.size(1)
     n_fft = 1 << (t + l - 1).bit_length()
     w_f = torch.fft.rfft(wav.float(), n=n_fft, dim=-1)
@@ -51,8 +80,7 @@ def synth_batch_rir(
     direct = tail_rms * (10.0 ** (direct_to_reverb_db / 20.0))
     rir = tail.clone()
     rir[:, 0:1] = direct.clamp(min=1e-3)
-    rir = rir / rir.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-    return rir
+    return rir / rir.norm(dim=-1, keepdim=True).clamp(min=1e-8)
 
 
 def scale_to_snr(target: torch.Tensor, interferer: torch.Tensor, snr_db: torch.Tensor) -> torch.Tensor:
@@ -61,6 +89,65 @@ def scale_to_snr(target: torch.Tensor, interferer: torch.Tensor, snr_db: torch.T
     i_rms = interferer.pow(2).mean(dim=-1, keepdim=True).add(1e-8).sqrt()
     desired = t_rms / (10.0 ** (snr_db / 20.0))
     return interferer * (desired / i_rms)
+
+
+class CausalWhisperMelFrontend(nn.Module):
+    """Strictly causal 10ms Slaney 128-bin Log10-Mel extractor (n_fft=400, hop=160).
+
+    Produces identical frames whether invoked offline on a full waveform or chunk-by-chunk
+    with `wav_tail` (last 240 samples).
+    """
+
+    N_FFT = 400
+    HOP_LENGTH = 160
+    REF_MAX = 1.0
+
+    def __init__(self, sr: int = 16000, n_mels: int = 128) -> None:
+        super().__init__()
+        self.sr = sr
+        self.n_mels = n_mels
+        self.register_buffer("window", torch.hann_window(self.N_FFT, dtype=torch.float32))
+        self.register_buffer("mel_fb", build_slaney_mel_filters(sr, self.N_FFT, n_mels))
+
+    def forward(
+        self,
+        wav: torch.Tensor,
+        wav_tail: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Convert 16kHz waveform [B, N] -> causal Log10-Mel [B, T_10, 128] + next wav_tail [B, 240].
+
+        Note: Drops the final extra frame at N // 160 when N is a multiple of 160 so 2560 samples
+        (160ms) yields exactly 16 Mel frames (10ms each) with zero boundary drift across chunks.
+        """
+        pad_len = self.N_FFT - self.HOP_LENGTH  # 240 samples
+        wav_f = wav.float()
+        if wav_tail is None:
+            wav_pad = F.pad(wav_f, (pad_len, 0))
+        else:
+            wav_pad = torch.cat([wav_tail.float(), wav_f], dim=-1)
+
+        # Keep exact multiple of HOP_LENGTH frames: N samples -> N // 160 frames
+        n_frames = wav_f.size(-1) // self.HOP_LENGTH
+        needed_samples = pad_len + (n_frames - 1) * self.HOP_LENGTH + self.N_FFT if n_frames > 0 else 0
+        next_tail = wav_pad[:, -pad_len:].detach()
+        if n_frames == 0:
+            return wav_f.new_zeros((wav_f.size(0), 0, self.n_mels)), next_tail
+
+        stft = torch.stft(
+            wav_pad[:, :needed_samples],
+            n_fft=self.N_FFT,
+            hop_length=self.HOP_LENGTH,
+            win_length=self.N_FFT,
+            window=self.window,
+            center=False,
+            return_complex=True,
+        )
+        power = stft.abs().pow(2.0)  # [B, 201, T_10]
+        mel = torch.matmul(self.mel_fb, power)  # [B, 128, T_10]
+        log_spec = mel.clamp(min=1e-10).log10()
+        log_spec = log_spec.clamp(min=self.REF_MAX - 8.0, max=self.REF_MAX + 2.0)
+        log_spec = (log_spec + 4.0) / 4.0
+        return log_spec.transpose(1, 2).contiguous(), next_tail
 
 
 class GPUOnlineAcousticMixer(nn.Module):
@@ -80,45 +167,11 @@ class GPUOnlineAcousticMixer(nn.Module):
         self.other_snr_range = other_snr_range
         self.event_snr_range = event_snr_range
         self.echo_snr_range = echo_snr_range
-
-        # Strict causal 10ms Log-Mel filterbank (hop=160, win=400, center=False)
-        self.n_fft = 512
-        self.hop_length = 160
-        self.win_length = 400
-        self.register_buffer("window", torch.hann_window(self.win_length))
-        self.register_buffer("mel_fb", self._build_mel_fb(sr, self.n_fft, n_mels))
-
-    @staticmethod
-    def _build_mel_fb(sr: int, n_fft: int, n_mels: int) -> torch.Tensor:
-        freqs = torch.linspace(0, sr / 2, n_fft // 2 + 1)
-        mel_min = 2595.0 * torch.log10(torch.tensor(1.0 + 0.0 / 700.0))
-        mel_max = 2595.0 * torch.log10(torch.tensor(1.0 + (sr / 2) / 700.0))
-        mels = torch.linspace(mel_min, mel_max, n_mels + 2)
-        hz = 700.0 * (10.0 ** (mels / 2595.0) - 1.0)
-        fb = torch.zeros(n_mels, n_fft // 2 + 1)
-        for i in range(n_mels):
-            left, center, right = hz[i], hz[i + 1], hz[i + 2]
-            up = (freqs - left) / (center - left + 1e-8)
-            down = (right - freqs) / (right - center + 1e-8)
-            fb[i] = torch.clamp(torch.minimum(up, down), min=0.0)
-        return fb
+        self.mel_frontend = CausalWhisperMelFrontend(sr=sr, n_mels=n_mels)
 
     def wav_to_causal_mel(self, wav: torch.Tensor) -> torch.Tensor:
-        """Compute strictly causal (left-padded, center=False) 10ms Log-Mel [B, T_10, F]."""
-        pad_left = self.win_length - self.hop_length
-        wav_pad = F.pad(wav.float(), (pad_left, 0))
-        stft = torch.stft(
-            wav_pad,
-            n_fft=self.n_fft,
-            hop_length=self.hop_length,
-            win_length=self.win_length,
-            window=self.window,
-            center=False,
-            return_complex=True,
-        )
-        power = stft.abs().pow(2)  # [B, F_bins, T_10]
-        mel = torch.matmul(self.mel_fb, power)  # [B, n_mels, T_10]
-        return torch.log(mel.clamp(min=1e-6)).transpose(1, 2)  # [B, T_10, n_mels]
+        mel, _ = self.mel_frontend(wav)
+        return mel
 
     @torch.no_grad()
     def forward(
@@ -127,22 +180,26 @@ class GPUOnlineAcousticMixer(nn.Module):
         x_other: torch.Tensor,
         x_ev: torch.Tensor,
         a_wav_ref: torch.Tensor,
+        external_rirs: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Mix stems on GPU and extract strictly causal 10ms Log-Mel features."""
+        """Mix stems on GPU and extract strictly causal 10ms Log10-Mel features."""
         b, t = x_clean.shape
         device = x_clean.device
 
-        # Near-field RIR for target, far-field RIR for interferer
-        rir_target = synth_batch_rir(b, direct_to_reverb_db=8.0, device=device)
-        rir_other = synth_batch_rir(b, direct_to_reverb_db=-1.0, device=device)
-        rir_echo = synth_batch_rir(b, direct_to_reverb_db=2.0, device=device)
+        if external_rirs is not None and external_rirs.size(0) >= 3 * b:
+            rir_target = external_rirs[:b]
+            rir_other = external_rirs[b : 2 * b]
+            rir_echo = external_rirs[2 * b : 3 * b]
+        else:
+            rir_target = synth_batch_rir(b, direct_to_reverb_db=8.0, device=device)
+            rir_other = synth_batch_rir(b, direct_to_reverb_db=-1.0, device=device)
+            rir_echo = synth_batch_rir(b, direct_to_reverb_db=2.0, device=device)
 
         t_rev = gpu_fft_convolve(x_clean, rir_target)
         o_rev = gpu_fft_convolve(x_other, rir_other)
 
-        # Simulate echo nonlinearity + random delay jitter (10-150 ms)
         drive = 1.8
-        echo_nl = torch.tanh(drive * a_wav_ref) / torch.tanh(torch.tensor(drive, device=device))
+        echo_nl = torch.tanh(drive * a_wav_ref) / math.tanh(drive)
         echo_rev = gpu_fft_convolve(echo_nl, rir_echo)
         echo_delayed = torch.zeros_like(echo_rev)
         delays = torch.randint(160, 2400, (b,), device=device)
@@ -163,17 +220,27 @@ class GPUOnlineAcousticMixer(nn.Module):
         peak = x_mic.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
         x_mic = 0.95 * x_mic / peak
 
-        # Derive 80ms frame energy VAD for VAP targets (1280 samples per 80ms frame @ 16kHz)
         hop_80 = 1280
         n_80 = t // hop_80
         user_vad = (
-            x_clean[:, : n_80 * hop_80].view(b, n_80, hop_80).pow(2).mean(dim=-1).sqrt() > 0.02
+            x_clean[:, : n_80 * hop_80].view(b, n_80, hop_80).pow(2).mean(dim=-1).sqrt() > 0.015
         ).long()
         ai_vad = (
-            a_wav_ref[:, : n_80 * hop_80].view(b, n_80, hop_80).pow(2).mean(dim=-1).sqrt() > 0.02
+            a_wav_ref[:, : n_80 * hop_80].view(b, n_80, hop_80).pow(2).mean(dim=-1).sqrt() > 0.015
         ).long()
 
-        # Simple 4-dim semantic action placeholder: [pb_flag, cursor_ratio, rem_sec, is_digits]
+        # 10ms target frame log-energy for fast-branch transient supervision
+        hop_10 = 160
+        n_10 = t // hop_10
+        target_energy_10ms = (
+            x_clean[:, : n_10 * hop_10]
+            .view(b, n_10, hop_10)
+            .pow(2)
+            .mean(dim=-1)
+            .clamp(min=1e-8)
+            .log10()
+        )
+
         cursor = torch.linspace(0.0, 1.0, n_80, device=device).view(1, n_80, 1).expand(b, -1, -1)
         a_sem_vec = torch.cat(
             [
@@ -194,4 +261,5 @@ class GPUOnlineAcousticMixer(nn.Module):
             "a_sem_vec": a_sem_vec,
             "user_vad_80ms": user_vad,
             "ai_vad_80ms": ai_vad,
+            "target_energy_10ms": target_energy_10ms,
         }

@@ -1,4 +1,4 @@
-"""Configuration dataclasses for Duplex-JEPA (300M pilot / 1B scale & ablations)."""
+"""Configuration dataclasses for Duplex-JEPA (v0.1.0)."""
 
 from __future__ import annotations
 
@@ -22,22 +22,26 @@ class DuplexJEPAConfig:
     use_fast_branch: bool = True
     fast_dim: int = 256
 
-    # Scale 2: 80ms/160ms Causal Backbone f_theta
+    # Scale 2: 80ms/160ms Causal Audio-Tower Backbone (100% weight-aligned with 300M pretrained tower)
+    downsample_hidden_size: int = 480  # 3x stride-2 Conv2d channels -> 480 * (128/8) = 7680
+    max_source_positions: int = 1500
     d_model: int = 1024
     num_layers: int = 24
     num_heads: int = 16
     ffn_dim: int = 4096
-    dropout: float = 0.05
+    target_out_dim: int = 2048  # Post-projector output dim (ln_post -> proj1 -> GELU -> proj2)
+    dropout: float = 0.0
 
     # Tri-branch disentangled latent dimensions
-    events_dim: int = 768  # Aligns with frozen BEATs/EAT teacher
+    events_dim: int = 768  # Aligns with frozen SED teacher
     other_dim: int = 512
     spk_embed_dim: int = 192
     spk_layers: tuple[int, ...] = (0, 4, 8)
     echo_layers: tuple[int, ...] = (2, 4)
     echo_window_80ms: int = 4  # 4 x 80ms = 320ms causal echo delay tolerance
+    echo_conv_channels: int = 64
     action_dim: int = 256
-    sem_vocab_size: int = 1024  # Lightweight placeholder or external tokenizer size
+    sem_vocab_size: int = 1024
 
     # Scale 3: 1.28s Slow Branch
     use_slow_branch: bool = True
@@ -66,6 +70,7 @@ class DuplexJEPAConfig:
     lambda_vap: float = 0.3
     lambda_reg: float = 0.1
     lambda_indep: float = 0.05
+    lambda_aux_scales: float = 0.1  # Fast/slow/speaker multi-scale auxiliary losses
 
     # EMA schedule
     ema_momentum_start: float = 0.996
@@ -73,7 +78,7 @@ class DuplexJEPAConfig:
 
     # Training defaults
     batch_size: int = 8
-    lr: float = 2e-4
+    lr: float = 1e-4
     weight_decay: float = 0.05
     max_steps: int = 50000
     warmup_steps: int = 2000
@@ -102,13 +107,16 @@ class DuplexJEPAConfig:
         """Fast tiny preset for CPU/GPU unit & smoke testing."""
         return cls(
             model_preset="tiny_smoke",
+            downsample_hidden_size=32,
             d_model=128,
-            num_layers=6,
+            num_layers=4,
             num_heads=4,
             ffn_dim=256,
+            target_out_dim=192,
             fast_dim=64,
             events_dim=96,
             other_dim=64,
+            echo_conv_channels=16,
             action_dim=64,
             slow_dim=64,
             slow_layers=1,
@@ -116,6 +124,6 @@ class DuplexJEPAConfig:
             pred_dim=64,
             pred_layers=2,
             pred_heads=4,
-            spk_layers=(0, 2, 4),
+            spk_layers=(0, 2),
             echo_layers=(1, 3),
         )
