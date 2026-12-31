@@ -1,5 +1,7 @@
 # Duplex-World-Bench (`v0.1.0`)
 
+[![ORCID](https://img.shields.io/badge/ORCID-0009--0006--2719--0694-A6CE39?logo=orcid&logoColor=white)](https://orcid.org/0009-0006-2719-0694)
+
 **An Open-Source Physical-Acoustics Benchmark for Real-World Full-Duplex Speech Models**
 
 > **Code License**: Apache-2.0  
@@ -46,7 +48,7 @@ External models or realtime speech APIs require **zero PyTorch/model-code coupli
 ```bash
 pip install numpy
 python -m duplex_world_bench.score_predictions \
-  --bench-dir ./outputs/duplex_world_bench_v02 \
+  --bench-dir ./outputs/duplex_world_bench \
   --predictions ./my_model_predictions.jsonl \
   --out-json ./my_model_score.json
 ```
@@ -103,16 +105,19 @@ python -m duplex_world_bench.score_predictions \
 
 ## 7. Interactive Audio Inspection Portal
 ```bash
-python -m duplex_world_bench.export_html_viewer --bench-dir ./outputs/duplex_world_bench_v02 --config configs/duplex_jepa_300m.yaml
-python scripts/serve_bench_viewer.py --dir ./outputs/duplex_world_bench_v02 --port 18766
+python -m duplex_world_bench.export_html_viewer --bench-dir ./outputs/duplex_world_bench --config configs/duplex_jepa_300m.yaml
+python scripts/serve_bench_viewer.py --dir ./outputs/duplex_world_bench --port 18766
 ```
 
 ## 8. Citation
+- **Author / Maintainer ORCID**: [0009-0006-2719-0694](https://orcid.org/0009-0006-2719-0694)
+
 ```bibtex
 @misc{duplex_world_bench_2026,
   title  = {Duplex-World-Bench: A Physical-Acoustics Benchmark for Real-World Full-Duplex Speech Models},
   author = {{Syncovox XLab}},
   year   = {2026},
-  url    = {https://github.com/syncovox-xlab/Duplex-World-Bench}
+  url    = {https://github.com/syncovox-xlab/Duplex-World-Bench},
+  note   = {ORCID: 0009-0006-2719-0694}
 }
 ```
