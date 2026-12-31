@@ -5,7 +5,7 @@
 [![HF Dataset](https://img.shields.io/badge/🤗%20Dataset-Duplex--World--Bench-yellow)](https://huggingface.co/datasets/syncovox-xlab/Duplex-World-Bench)
 [![ORCID](https://img.shields.io/badge/ORCID-0009--0006--2719--0694-A6CE39?logo=orcid&logoColor=white)](https://orcid.org/0009-0006-2719-0694)
 
-**Causal Action-Conditioned Disentangled Audio-JEPA** (`v0.1.0`) — An open-source research codebase exploring strictly causal (`160 ms` chunk) auditory world models for full-duplex speech interaction, evaluated on the standalone physical-acoustics benchmark **[`Duplex-World-Bench`](https://github.com/syncovox-xlab/Duplex-World-Bench)** ([HuggingFace Dataset](https://huggingface.co/datasets/syncovox-xlab/Duplex-World-Bench)).
+**Causal Action-Conditioned Disentangled Audio-JEPA** (`v0.1.0`) — An open-source research codebase exploring strictly causal (`160 ms` chunk) auditory world models for full-duplex speech interaction, evaluated on the standalone Mandarin Chinese (`zh-CN`) physical-acoustics benchmark **[`Duplex-World-Bench`](https://github.com/syncovox-xlab/Duplex-World-Bench)** ([HuggingFace Dataset](https://huggingface.co/datasets/syncovox-xlab/Duplex-World-Bench)).
 
 > **Version**: `v0.1.0` (Initial open-source release; active iteration)  
 > **License**: [Apache-2.0](LICENSE)  

@@ -360,7 +360,7 @@ def evaluate_v02(
         else None
     )
     mel_fe = CausalWhisperMelFrontend(sr=cfg.sample_rate, n_mels=cfg.n_mels).to(device).eval()
-    print(f"[Eval v0.2] Models loaded in {time.time() - t_start:.1f}s (asr_lm={asr_decoder is not None})", flush=True)
+    print(f"[Eval v0.1.0] Models loaded in {time.time() - t_start:.1f}s (asr_lm={asr_decoder is not None})", flush=True)
 
     results: dict[str, Any] = {
         "benchmark_version": "0.1.0",
