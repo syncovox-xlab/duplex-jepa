@@ -67,7 +67,7 @@ def compute_pareto_auc(patience_rates: list[float], fast_barge_rates: list[float
     ys = np.array([p[1] for p in pts], dtype=np.float64)
     if len(xs) < 2:
         return float(xs[0] * ys[0]) if len(xs) == 1 else 0.0
-    return float(np.trapezoid(ys, xs))
+    return float(getattr(np, "trapezoid", np.trapz)(ys, xs))
 
 
 def run_leakage_probe(

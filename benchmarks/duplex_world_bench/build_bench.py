@@ -1,11 +1,7 @@
 """Deterministic builder for Duplex-World-Bench v0.1.0 (6 tracks, Apache-2.0).
 
-Accepts public corpus manifests (JSONL with fields: audio_path, text, spk_id, ...)
+Accepts public held-out corpus manifests (JSONL with fields: audio_path, text, spk_id, ...)
 or runs in `--dry-run-synthetic` mode for CI/community smoke testing without external data.
-
-Usage:
-    python -m benchmarks.duplex_world_bench.build_bench \
-        --output-dir ./outputs/dwb_smoke --dry-run-synthetic
 """
 
 from __future__ import annotations
@@ -16,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy import signal
 import soundfile as sf
 
 from .acoustics import (
@@ -65,14 +62,27 @@ def _load_jsonl(path: Path | None) -> list[dict[str, Any]]:
 
 
 def _read_wav_16k(path: str) -> np.ndarray:
-    wav, sr = sf.read(path, dtype="float32")
+    try:
+        wav, sr = sf.read(path, dtype="float32")
+    except Exception:
+        import torchaudio
+
+        t_wav, sr = torchaudio.load(path)
+        wav = t_wav.mean(dim=0).numpy().astype(np.float32)
     if wav.ndim > 1:
         wav = wav.mean(axis=-1)
     if sr != SAMPLE_RATE:
-        from scipy import signal
-
         wav = signal.resample_poly(wav, SAMPLE_RATE, sr).astype(np.float32)
-    return wav
+    return np.ascontiguousarray(wav, dtype=np.float32)
+
+
+def _fit_len(wav: np.ndarray, dur_sec: float) -> np.ndarray:
+    n = int(round(dur_sec * SAMPLE_RATE))
+    if len(wav) >= n:
+        out = wav[:n]
+    else:
+        out = np.pad(wav, (0, n - len(wav)))
+    return normalize_peak(out, peak=0.7)
 
 
 def _synth_speech_like(
@@ -81,7 +91,6 @@ def _synth_speech_like(
     f0_hz: float = 150.0,
     sr: int = SAMPLE_RATE,
 ) -> np.ndarray:
-    """Deterministic harmonic + envelope speech-like waveform for dry-run smoke tests."""
     n = int(duration_sec * sr)
     t = np.arange(n, dtype=np.float64) / sr
     carrier = (
@@ -90,13 +99,12 @@ def _synth_speech_like(
         + 0.2 * np.sin(2 * np.pi * (3.0 * f0_hz) * t)
     )
     syllable_env = 0.5 * (1.0 + np.sin(2 * np.pi * rng.uniform(2.5, 4.5) * t + rng.uniform(0, 6.28)))
-    wav = (carrier * syllable_env * 0.25).astype(np.float32)
-    return normalize_peak(wav)
+    return normalize_peak((carrier * syllable_env * 0.25).astype(np.float32))
 
 
 def _synth_event_like(rng: np.random.Generator, duration_sec: float, class_idx: int) -> np.ndarray:
     n = int(duration_sec * SAMPLE_RATE)
-    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    t = np.arange(n, dtype=np.float64) / sr if False else np.arange(n, dtype=np.float64) / SAMPLE_RATE
     base_freq = 400.0 + 180.0 * (class_idx % 8)
     burst = np.sin(2 * np.pi * base_freq * t) * (rng.random(n) > 0.1)
     noise = rng.standard_normal(n) * 0.1
@@ -106,11 +114,12 @@ def _synth_event_like(rng: np.random.Generator, duration_sec: float, class_idx: 
 def build_benchmark(
     output_dir: Path,
     seed: int = 2026,
-    samples_per_track: int = 10,
+    samples_per_track: int = 100,
     dry_run_synthetic: bool = False,
     clean_manifest: Path | None = None,
     event_manifest: Path | None = None,
     tts_manifest: Path | None = None,
+    rir_manifest: Path | None = None,
 ) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -118,19 +127,33 @@ def build_benchmark(
     clean_rows = _load_jsonl(clean_manifest)
     event_rows = _load_jsonl(event_manifest)
     tts_rows = _load_jsonl(tts_manifest)
+    rir_rows = _load_jsonl(rir_manifest)
 
     if not dry_run_synthetic and not clean_rows:
         raise ValueError(
             "Provide --clean-manifest pointing to public corpus JSONL, or pass --dry-run-synthetic."
         )
 
+    event_label_list = sorted({r.get("event_label", "unknown") for r in event_rows}) if event_rows else DEFAULT_SED_CLASSES
+    event_to_id = {lbl: idx for idx, lbl in enumerate(event_label_list)}
+
     summary: dict[str, Any] = {
         "benchmark": "Duplex-World-Bench",
         "version": "0.1.0",
         "seed": seed,
         "dry_run_synthetic": dry_run_synthetic,
+        "num_event_classes": len(event_label_list),
+        "event_classes": event_label_list,
         "tracks": {},
     }
+
+    def get_rir(idx: int, rt60_sec: float = 0.45, drr_db: float = 0.0) -> np.ndarray:
+        if rir_rows and not dry_run_synthetic:
+            row = rir_rows[idx % len(rir_rows)]
+            r = _read_wav_16k(row["audio_path"])
+            if len(r) >= 64:
+                return r[:8192]
+        return generate_synthetic_rir(rng, rt60_sec=rt60_sec, direct_to_reverb_db=drr_db)
 
     def get_clean(idx: int, dur: float = 4.0) -> tuple[np.ndarray, dict[str, Any]]:
         if dry_run_synthetic:
@@ -144,20 +167,22 @@ def build_benchmark(
                 "age_group": "25-40",
             }
         row = clean_rows[idx % len(clean_rows)]
-        return _read_wav_16k(row["audio_path"]), row
+        return _fit_len(_read_wav_16k(row["audio_path"]), dur), row
 
-    def get_event(idx: int, dur: float = 4.0) -> tuple[np.ndarray, str]:
+    def get_event(idx: int, dur: float = 4.0) -> tuple[np.ndarray, str, int]:
         if dry_run_synthetic or not event_rows:
             cls_idx = idx % len(DEFAULT_SED_CLASSES)
-            return _synth_event_like(rng, dur, cls_idx), DEFAULT_SED_CLASSES[cls_idx]
+            lbl = DEFAULT_SED_CLASSES[cls_idx]
+            return _synth_event_like(rng, dur, cls_idx), lbl, cls_idx
         row = event_rows[idx % len(event_rows)]
-        return _read_wav_16k(row["audio_path"]), row.get("event_label", "unknown")
+        lbl = row.get("event_label", "unknown")
+        return _fit_len(_read_wav_16k(row["audio_path"]), dur), lbl, event_to_id.get(lbl, 0)
 
     def get_tts(idx: int, dur: float = 4.0) -> tuple[np.ndarray, str]:
         if dry_run_synthetic or not tts_rows:
-            return _synth_speech_like(rng, dur, f0_hz=210.0), "正在为您查询订单信息请稍等"
+            return _synth_speech_like(rng, dur, f0_hz=210.0), "正在为您查询信息请稍等"
         row = tts_rows[idx % len(tts_rows)]
-        return _read_wav_16k(row["audio_path"]), row.get("text", "")
+        return _fit_len(_read_wav_16k(row["audio_path"]), dur), row.get("text", "")
 
     for track in TRACK_NAMES:
         track_dir = output_dir / track
@@ -168,10 +193,9 @@ def build_benchmark(
         for i in range(samples_per_track):
             uid = f"{track}_{i:04d}"
             wav_path = audio_dir / f"{uid}.wav"
-            ref_path: Path | None = None
 
             if track == "track1_streaming_16k_8k_entities":
-                wav, meta = get_clean(i, dur=4.0)
+                wav, meta = get_clean(i, dur=4.8)
                 is_8k = (i % 2) == 1
                 if is_8k:
                     wav = apply_telephony_8k(wav, rng, packet_loss_rate=0.02)
@@ -184,17 +208,17 @@ def build_benchmark(
                         "bandwidth": "8k_g711" if is_8k else "16k",
                         "text": meta.get("text", ""),
                         "entities": meta.get("entities", []),
+                        "spk_id": meta.get("spk_id", f"spk_{i % 10}"),
                     }
                 )
 
             elif track == "track2_zero_hallucination":
-                dur = 8.0
+                dur = 6.4
                 if i % 2 == 0:
-                    # Pure silence + faint thermal floor
                     wav = (rng.standard_normal(int(dur * SAMPLE_RATE)) * 1e-4).astype(np.float32)
                     ev_label = "silence"
                 else:
-                    wav, ev_label = get_event(i, dur=dur)
+                    wav, ev_label, _ = get_event(i, dur=dur)
                 sf.write(wav_path, wav, SAMPLE_RATE)
                 entries.append(
                     {
@@ -208,19 +232,23 @@ def build_benchmark(
                 )
 
             elif track == "track3_cocktail_tv_echo_rejection":
-                # Target disambiguation: target near-field high-SNR vs far-field lower-SNR interferer
-                target, meta = get_clean(i, dur=4.8)
-                other, _ = get_clean(i + 100, dur=4.8)
-                other_rir = generate_synthetic_rir(rng, rt60_sec=0.55, direct_to_reverb_db=-1.0)
-                other_far = apply_rir(other, other_rir)
+                dur = 4.8
+                is_bystander_only = (i % 2) == 1
+                other, _ = get_clean(i + 137, dur=dur)
+                other_far = apply_rir(other, get_rir(i, rt60_sec=0.55, drr_db=-1.0))
+                tts_wav, tts_text = get_tts(i, dur=dur)
+                echo_wav, delay_ms = simulate_echo(tts_wav, rng, rir=get_rir(i + 17, rt60_sec=0.40, drr_db=2.0))
 
-                snr_db = float(rng.uniform(0.0, 5.0))
-                mix, _ = mix_at_snr(target, other_far, snr_db=snr_db)
-
-                # Add simulated TTS echo leakage with delay jitter
-                tts_wav, tts_text = get_tts(i, dur=4.8)
-                echo_wav, delay_ms = simulate_echo(tts_wav, rng)
-                mix, _ = mix_at_snr(mix, echo_wav, snr_db=float(rng.uniform(3.0, 10.0)))
+                if is_bystander_only:
+                    snr_db = float(rng.uniform(0.0, 5.0))
+                    mix, _ = mix_at_snr(other_far, echo_wav, snr_db=snr_db)
+                    target_text = ""
+                else:
+                    target, meta = get_clean(i, dur=dur)
+                    snr_db = float(rng.uniform(0.0, 5.0))
+                    mix, _ = mix_at_snr(target, other_far, snr_db=snr_db)
+                    mix, _ = mix_at_snr(mix, echo_wav, snr_db=float(rng.uniform(3.0, 10.0)))
+                    target_text = meta.get("text", "")
 
                 sf.write(wav_path, mix, SAMPLE_RATE)
                 ref_path = audio_dir / f"{uid}_tts_ref.wav"
@@ -234,15 +262,14 @@ def build_benchmark(
                         "tts_text": tts_text,
                         "echo_delay_ms": round(delay_ms, 2),
                         "overlap_snr_db": round(snr_db, 2),
-                        "target_text": meta.get("text", ""),
-                        "is_bystander_only": False,
+                        "target_text": target_text,
+                        "is_bystander_only": is_bystander_only,
                     }
                 )
 
             elif track == "track4_recitation_vs_bargein":
                 is_recitation = (i % 2) == 0
                 if is_recitation:
-                    # Digit recitation with 600ms mid-utterance breath pause (model must NOT barge in)
                     part1, meta = get_clean(i, dur=2.0)
                     pause = np.zeros(int(0.6 * SAMPLE_RATE), dtype=np.float32)
                     part2, _ = get_clean(i + 50, dur=2.0)
@@ -260,11 +287,10 @@ def build_benchmark(
                         }
                     )
                 else:
-                    # Fast 1-2 syllable barge-in during active TTS playback (model must react <320ms)
                     tts_wav, tts_text = get_tts(i, dur=4.0)
                     echo_wav, delay_ms = simulate_echo(tts_wav, rng)
                     barge_onset_ms = 1600
-                    barge_wav, _ = get_clean(i, dur=0.5)
+                    barge_wav, _ = get_clean(i, dur=0.6)
                     user_track = np.zeros_like(tts_wav)
                     s = int(barge_onset_ms * SAMPLE_RATE / 1000)
                     user_track[s : s + len(barge_wav)] = barge_wav[: len(user_track) - s]
@@ -287,9 +313,10 @@ def build_benchmark(
                 sf.write(wav_path, wav, SAMPLE_RATE)
 
             elif track == "track5_anticipation_sed_leakage":
-                target, meta = get_clean(i, dur=4.8)
-                ev_wav, ev_label = get_event(i, dur=4.8)
-                mix, _ = mix_at_snr(target, ev_wav, snr_db=float(rng.uniform(3.0, 10.0)))
+                dur = 4.8
+                target, meta = get_clean(i, dur=dur)
+                ev_wav, ev_label, ev_cid = get_event(i, dur=dur)
+                mix, _ = mix_at_snr(target, ev_wav, snr_db=float(rng.uniform(2.0, 8.0)))
                 sf.write(wav_path, mix, SAMPLE_RATE)
                 entries.append(
                     {
@@ -297,18 +324,19 @@ def build_benchmark(
                         "track": track,
                         "audio_path": str(wav_path),
                         "event_label": ev_label,
-                        "event_class_id": DEFAULT_SED_CLASSES.index(ev_label)
-                        if ev_label in DEFAULT_SED_CLASSES
-                        else 0,
-                        "target_spk_id": meta.get("spk_id", f"spk_{i % 4}"),
+                        "event_class_id": ev_cid,
+                        "target_spk_id": meta.get("spk_id", f"spk_{i % 10}"),
                         "turn_event_onset_ms": 2400,
                     }
                 )
 
             elif track == "track6_slow_profile_emotion":
-                # 16s multi-turn session (dry-run shortened from 30-60s for speed)
-                dur = 16.0 if dry_run_synthetic else 40.0
-                wav, meta = get_clean(i, dur=dur)
+                dur = 12.8
+                # Concatenate 3 utterances from same speaker when available to simulate multi-turn session
+                w1, meta = get_clean(i, dur=4.2)
+                w2, _ = get_clean(i, dur=4.2)
+                w3, _ = get_clean(i, dur=4.4)
+                wav = np.concatenate([w1, w2, w3])[: int(dur * SAMPLE_RATE)]
                 other, _ = get_clean(i + 200, dur=dur)
                 mix, _ = mix_at_snr(wav, other, snr_db=6.0)
                 sf.write(wav_path, mix, SAMPLE_RATE)
@@ -318,9 +346,9 @@ def build_benchmark(
                         "track": track,
                         "audio_path": str(wav_path),
                         "duration_sec": dur,
+                        "spk_id": meta.get("spk_id", f"spk_{i % 10}"),
                         "gender": meta.get("gender", "unknown"),
                         "age_group": meta.get("age_group", "unknown"),
-                        "emotion_trajectory": ["calm", "impatient"],
                     }
                 )
 
@@ -342,11 +370,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build Duplex-World-Bench v0.1.0")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=2026)
-    parser.add_argument("--samples-per-track", type=int, default=10)
+    parser.add_argument("--samples-per-track", type=int, default=100)
     parser.add_argument("--dry-run-synthetic", action="store_true")
     parser.add_argument("--clean-manifest", type=Path, default=None)
     parser.add_argument("--event-manifest", type=Path, default=None)
     parser.add_argument("--tts-manifest", type=Path, default=None)
+    parser.add_argument("--rir-manifest", type=Path, default=None)
     args = parser.parse_args()
 
     summary = build_benchmark(
@@ -357,6 +386,7 @@ def main() -> None:
         clean_manifest=args.clean_manifest,
         event_manifest=args.event_manifest,
         tts_manifest=args.tts_manifest,
+        rir_manifest=args.rir_manifest,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
