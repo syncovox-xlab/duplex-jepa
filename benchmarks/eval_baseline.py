@@ -30,8 +30,8 @@ from duplex_jepa.gpu_mixer import CausalWhisperMelFrontend
 from duplex_jepa.infer_stream import vap_probs_to_user_bargein
 from duplex_jepa.model import DuplexJEPA
 
-from .build_bench import compute_mutual_information_bits
-from .evaluate import compute_cer, compute_entity_em, compute_pareto_auc, compute_zero_hallucination
+from duplex_world_bench.build_bench import compute_mutual_information_bits
+from duplex_world_bench.evaluate import compute_cer, compute_entity_em, compute_pareto_auc, compute_zero_hallucination
 
 
 CN_DIGIT_MAP = str.maketrans({

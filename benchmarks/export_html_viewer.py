@@ -30,7 +30,7 @@ from .eval_baseline import (
     normalize_asr_text,
     run_batched_clips,
 )
-from .evaluate import compute_cer, compute_entity_em
+from duplex_world_bench.evaluate import compute_cer, compute_entity_em
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>

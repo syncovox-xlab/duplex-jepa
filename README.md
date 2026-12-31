@@ -1,6 +1,11 @@
 # Duplex-JEPA
 
-**Causal Action-Conditioned Disentangled Audio-JEPA** (`v0.1.0`) — An open-source research codebase exploring strictly causal (`160 ms` chunk) auditory world models for full-duplex speech interaction, together with the physical-acoustics benchmark **`Duplex-World-Bench`** (`v0.1.0`).
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Benchmark](https://img.shields.io/badge/Benchmark-Duplex--World--Bench-orange)](https://github.com/syncovox-xlab/Duplex-World-Bench)
+[![HF Dataset](https://img.shields.io/badge/🤗%20Dataset-Duplex--World--Bench-yellow)](https://huggingface.co/datasets/syncovox-xlab/Duplex-World-Bench)
+[![ORCID](https://img.shields.io/badge/ORCID-0009--0006--2719--0694-A6CE39?logo=orcid&logoColor=white)](https://orcid.org/0009-0006-2719-0694)
+
+**Causal Action-Conditioned Disentangled Audio-JEPA** (`v0.1.0`) — An open-source research codebase exploring strictly causal (`160 ms` chunk) auditory world models for full-duplex speech interaction, evaluated on the standalone physical-acoustics benchmark **[`Duplex-World-Bench`](https://github.com/syncovox-xlab/Duplex-World-Bench)** ([HuggingFace Dataset](https://huggingface.co/datasets/syncovox-xlab/Duplex-World-Bench)).
 
 > **Version**: `v0.1.0` (Initial open-source release; active iteration)  
 > **License**: [Apache-2.0](LICENSE)  
@@ -11,13 +16,13 @@
 - **Disentangled Acoustic Latents**: Separates target speech (`z_target`), background sound events (`z_events`), and interfering speakers (`z_other`) via frozen specialist teachers and nonlinear RBF-HSIC independence, evaluated via cross-branch Leakage Probes.
 - **Action-Conditioned Future & Turn Anticipation**: Supports echo-reference and playback conditioning alongside multi-hypothesis Winner-Takes-All (`K=4`) future latent prediction and 256-class Voice Activity Projection (VAP).
 - **GPU-Accelerated Online Acoustic Mixing**: Batched GPU FFTConv RIR simulation (supporting real RIR pools such as OpenSLR SLR28), echo delay/nonlinearity injection, and Slaney 128-bin causal Log10-Mel extraction.
-- **`Duplex-World-Bench` (`v0.1.0`)**: Reproducible 6-track physical-acoustics evaluation suite built from public corpora.
+- **Decoupled Evaluation (`Duplex-World-Bench`)**: Evaluated via the standalone [`syncovox-xlab/Duplex-World-Bench`](https://github.com/syncovox-xlab/Duplex-World-Bench) package and [HuggingFace Dataset](https://huggingface.co/datasets/syncovox-xlab/Duplex-World-Bench).
 
 ## Repository Structure
 ```text
 duplex-jepa/
 ├── src/duplex_jepa/                     # Model, data stream, GPU mixer, losses, training & streaming inference
-├── benchmarks/duplex_world_bench/       # 6-track benchmark builder, acoustic simulator & evaluator
+├── benchmarks/                          # Duplex-JEPA-specific evaluation & HTML viewer adapters (depends on duplex-world-bench)
 ├── configs/
 │   └── duplex_jepa_300m.yaml            # Default 300M model & pretraining configuration
 ├── scripts/
@@ -33,13 +38,16 @@ duplex-jepa/
 ```bash
 pip install -r requirements.txt
 pip install -e .
-PYTHONPATH="src:benchmarks" python tests/test_hardening.py
+# Optional: install standalone Duplex-World-Bench for evaluation
+pip install -e ".[eval]"
+
+PYTHONPATH="src" python tests/test_hardening.py
 ```
 
 ### 2. Synthetic Smoke Test (No External Data Required)
 ```bash
-PYTHONPATH="src:benchmarks" python -m duplex_jepa.train --config configs/duplex_jepa_300m.yaml --synthetic-smoke-test
-PYTHONPATH="src:benchmarks" python -m duplex_jepa.infer_stream --config configs/duplex_jepa_300m.yaml --synthetic-smoke-test
+PYTHONPATH="src" python -m duplex_jepa.train --config configs/duplex_jepa_300m.yaml --synthetic-smoke-test
+PYTHONPATH="src" python -m duplex_jepa.infer_stream --config configs/duplex_jepa_300m.yaml --synthetic-smoke-test
 ```
 
 ### 3. Prepare Public Dataset Manifests & Launch Pretraining
@@ -57,8 +65,28 @@ export DUPLEX_JEPA_OUT_DIR=./runs/exp_300m
 bash scripts/launch_ddp.sh 8 configs/duplex_jepa_300m.yaml
 ```
 
-### 4. Build & Dry-Run `Duplex-World-Bench` (`v0.1.0`)
+### 4. Evaluate on `Duplex-World-Bench` (`v0.1.0`)
 ```bash
-PYTHONPATH="src:benchmarks" python -m duplex_world_bench.build_bench --output-dir ./outputs/dwb_smoke --dry-run-synthetic
-PYTHONPATH="src:benchmarks" python -m duplex_world_bench.evaluate --bench-dir ./outputs/dwb_smoke --run-leakage-smoke
+# Load benchmark audio directly from HuggingFace:
+#   datasets.load_dataset("syncovox-xlab/Duplex-World-Bench", "track1_streaming_16k_8k_entities", split="test")
+# Or build locally via the standalone Duplex-World-Bench CLI:
+python -m duplex_world_bench.build_bench --output-dir ./outputs/dwb_smoke --dry-run-synthetic
+
+# Run Duplex-JEPA model-specific 6-track evaluation
+PYTHONPATH="src:." python -m benchmarks.eval_baseline \
+  --bench-dir ./outputs/dwb_smoke \
+  --config configs/duplex_jepa_300m.yaml
+```
+
+## Citation
+- **Author / Maintainer ORCID**: [0009-0006-2719-0694](https://orcid.org/0009-0006-2719-0694)
+
+```bibtex
+@misc{duplex_jepa_2026,
+  title  = {Duplex-JEPA: Causal Action-Conditioned Disentangled Audio-JEPA},
+  author = {{Syncovox XLab}},
+  year   = {2026},
+  url    = {https://github.com/syncovox-xlab/duplex-jepa},
+  note   = {ORCID: 0009-0006-2719-0694}
+}
 ```

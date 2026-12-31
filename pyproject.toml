@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "duplex-jepa"
 version = "0.1.0"
-description = "Causal Action-Conditioned Disentangled Audio-JEPA & Duplex-World-Bench"
+description = "Causal Action-Conditioned Disentangled Audio-JEPA"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
@@ -18,5 +18,11 @@ dependencies = [
     "scipy>=1.10.0",
 ]
 
+[project.optional-dependencies]
+eval = [
+    "duplex-world-bench @ git+https://github.com/syncovox-xlab/Duplex-World-Bench.git",
+    "datasets>=2.18.0",
+]
+
 [tool.setuptools.packages.find]
-where = ["src", "benchmarks"]
+where = ["src"]
