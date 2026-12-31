@@ -1,6 +1,6 @@
-"""Deterministic builder for Duplex-World-Bench v0.2.0 (6 tracks, Apache-2.0).
+"""Deterministic builder for Duplex-World-Bench v0.1.0 (6 tracks, Apache-2.0).
 
-Key v0.2.0 methodological guarantees:
+Key v0.1.0 methodological guarantees:
 - Track 1 (Paired 16k vs 8k G.711+PLC & Hard Entities): Every utterance is evaluated in BOTH
   16k and 8k_g711 (paired comparison) with annotated phone/plate/order/email/address/numeric spans.
 - Track 2 (Long-Stream 24s Zero-Hallucination Stress): 4 adversarial non-speech regimes
@@ -171,7 +171,7 @@ def build_from_v02_recipe(output_dir: Path, recipe: dict[str, Any], seed: int = 
 
     summary: dict[str, Any] = {
         "benchmark": "Duplex-World-Bench",
-        "version": "0.2.0",
+        "version": "0.1.0",
         "seed": seed,
         "dry_run_synthetic": False,
         "tracks": {},
@@ -500,7 +500,7 @@ def build_synthetic_smoke(output_dir: Path, seed: int = 2026) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, Any] = {
         "benchmark": "Duplex-World-Bench",
-        "version": "0.2.0",
+        "version": "0.1.0",
         "seed": seed,
         "dry_run_synthetic": True,
         "tracks": {},
@@ -525,7 +525,7 @@ def build_synthetic_smoke(output_dir: Path, seed: int = 2026) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build Duplex-World-Bench v0.2.0")
+    parser = argparse.ArgumentParser(description="Build Duplex-World-Bench v0.1.0")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--recipe-json", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=2026)

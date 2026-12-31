@@ -1,4 +1,4 @@
-"""High-throughput batched v0.2.0 evaluator for Duplex-World-Bench (Tracks 1-6 + ASR LM + Orthogonal Probes).
+"""High-throughput batched v0.1.0 evaluator for Duplex-World-Bench (Tracks 1-6 + ASR LM + Orthogonal Probes).
 
 Features:
 - Batched GPU feature extraction & batched KV-cached Qwen3-1.7B ASR LM greedy decoding (~20x faster)
@@ -363,7 +363,7 @@ def evaluate_v02(
     print(f"[Eval v0.2] Models loaded in {time.time() - t_start:.1f}s (asr_lm={asr_decoder is not None})", flush=True)
 
     results: dict[str, Any] = {
-        "benchmark_version": "0.2.0",
+        "benchmark_version": "0.1.0",
         "bench_dir": str(bench_dir),
         "model_preset": cfg.model_preset,
         "asr_lm_enabled": asr_decoder is not None,
@@ -661,7 +661,7 @@ def main() -> None:
     os.environ.setdefault("MKL_NUM_THREADS", "4")
     torch.set_num_threads(4)
 
-    ap = argparse.ArgumentParser(description="Evaluate frozen Duplex-JEPA baseline on Duplex-World-Bench v0.2.0")
+    ap = argparse.ArgumentParser(description="Evaluate frozen Duplex-JEPA baseline on Duplex-World-Bench v0.1.0")
     ap.add_argument("--bench-dir", type=Path, required=True)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--init-ckpt", type=str, default=os.environ.get("INIT_ENCODER_CKPT", ""))

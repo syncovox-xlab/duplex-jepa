@@ -1,4 +1,4 @@
-"""Model-agnostic offline scorer for Duplex-World-Bench v0.2.0 (`predictions.jsonl`).
+"""Model-agnostic offline scorer for Duplex-World-Bench v0.1.0 (`predictions.jsonl`).
 
 Allows ANY external model or realtime API (Whisper, Qwen-Omni, Moshi, Gemini Live,
 GPT-4o Realtime, WavLM, or custom pipelines) to evaluate on Duplex-World-Bench without
@@ -105,7 +105,7 @@ def score_predictions(bench_dir: Path, pred_path: Path) -> dict[str, Any]:
     preds = {row["id"]: row for row in _load_jsonl(pred_path) if "id" in row}
     report: dict[str, Any] = {
         "benchmark": "Duplex-World-Bench",
-        "version": "0.2.0",
+        "version": "0.1.0",
         "predictions_loaded": len(preds),
         "tracks": {},
     }
@@ -323,7 +323,7 @@ def score_predictions(bench_dir: Path, pred_path: Path) -> dict[str, Any]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Model-agnostic scorer for Duplex-World-Bench v0.2.0")
+    ap = argparse.ArgumentParser(description="Model-agnostic scorer for Duplex-World-Bench v0.1.0")
     ap.add_argument("--bench-dir", type=Path, required=True)
     ap.add_argument("--predictions", type=Path, required=True, help="Path to predictions.jsonl")
     ap.add_argument("--out-json", type=Path, default=None)

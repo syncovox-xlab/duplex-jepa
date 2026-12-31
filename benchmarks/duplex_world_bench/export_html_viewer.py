@@ -1,4 +1,4 @@
-"""Export interactive HTML inspection & acceptance portal for Duplex-World-Bench v0.2.0.
+"""Export interactive HTML inspection & acceptance portal for Duplex-World-Bench v0.1.0.
 
 Generates `<bench_dir>/viewer_data.json` and `<bench_dir>/index.html` containing:
 - Full Step-0 aggregate scorecard & methodological verification (including 20x10 MI=0 matrix)
@@ -38,7 +38,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Duplex-World-Bench v0.2.0 — 听觉与指标验收台</title>
+<title>Duplex-World-Bench v0.1.0 — 听觉与指标验收台</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -176,7 +176,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <body>
 <header>
   <h1>
-    <span>Duplex-World-Bench v0.2.0 验收工作台</span>
+    <span>Duplex-World-Bench v0.1.0 验收工作台</span>
     <span class="badge b-blue" id="hdr-total">加载中...</span>
     <span class="badge b-green">100% 公开合规语料</span>
     <span class="badge b-purple">Track 5A I(Spk;Event) = 0.000 bits</span>
@@ -393,7 +393,7 @@ function renderOverview() {
   }
   document.getElementById("content-area").innerHTML = `
     <div class="guide-box">
-      <div class="guide-title">Duplex-World-Bench v0.2.0 六大赛道设计合理性与 Step-0 实测基线总表</div>
+      <div class="guide-title">Duplex-World-Bench v0.1.0 六大赛道设计合理性与 Step-0 实测基线总表</div>
       <p class="sub">点击上方任意赛道标签页即可逐条试听音频、核查参考轨与 Step-0 模型输出。</p>
       <table class="overview-table">
         <thead>
@@ -864,7 +864,7 @@ def export_portal(
 
     payload = {
         "benchmark": "Duplex-World-Bench",
-        "version": "0.2.0",
+        "version": "0.1.0",
         "total_clips": 1690,
         "baseline_report": baseline_report,
         "track5a_matrix_counts": matrix_20x10,
@@ -881,7 +881,7 @@ def main() -> None:
     os.environ.setdefault("MKL_NUM_THREADS", "4")
     torch.set_num_threads(4)
 
-    ap = argparse.ArgumentParser(description="Export interactive HTML viewer for Duplex-World-Bench v0.2.0")
+    ap = argparse.ArgumentParser(description="Export interactive HTML viewer for Duplex-World-Bench v0.1.0")
     ap.add_argument("--bench-dir", type=Path, required=True)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--init-ckpt", type=str, default=os.environ.get("INIT_ENCODER_CKPT", ""))
