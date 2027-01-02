@@ -208,6 +208,7 @@ class AudioTowerSelfAttention(nn.Module):
         chunk_size: int = 2,
         left_window: int = 75,
         dropout: float = 0.0,
+        is_bidirectional: bool = False,
     ) -> None:
         super().__init__()
         assert d_model % num_heads == 0
@@ -216,6 +217,7 @@ class AudioTowerSelfAttention(nn.Module):
         self.chunk_size = chunk_size
         self.left_window = left_window
         self.dropout = dropout
+        self.is_bidirectional = is_bidirectional
 
         self.q_proj = nn.Linear(d_model, d_model, bias=True)
         self.k_proj = nn.Linear(d_model, d_model, bias=True)
@@ -242,8 +244,12 @@ class AudioTowerSelfAttention(nn.Module):
         else:
             all_k_idx = cur_idx
 
-        attn_mask = build_index_chunk_causal_mask(
-            cur_idx, all_k_idx, chunk_size=self.chunk_size, left_window=self.left_window
+        attn_mask = (
+            None
+            if self.is_bidirectional
+            else build_index_chunk_causal_mask(
+                cur_idx, all_k_idx, chunk_size=self.chunk_size, left_window=self.left_window
+            )
         )
         out = F.scaled_dot_product_attention(
             q,
@@ -273,11 +279,12 @@ class AudioTowerLayer(nn.Module):
         chunk_size: int = 2,
         left_window: int = 75,
         dropout: float = 0.0,
+        is_bidirectional: bool = False,
     ) -> None:
         super().__init__()
         self.self_attn_layer_norm = nn.LayerNorm(d_model)
         self.self_attn = AudioTowerSelfAttention(
-            d_model, num_heads, chunk_size=chunk_size, left_window=left_window, dropout=dropout
+            d_model, num_heads, chunk_size=chunk_size, left_window=left_window, dropout=dropout, is_bidirectional=is_bidirectional
         )
         self.final_layer_norm = nn.LayerNorm(d_model)
         self.fc1 = nn.Linear(d_model, ffn_dim, bias=True)
@@ -316,8 +323,10 @@ class AudioTowerBackbone(nn.Module):
         chunk_size: int = 2,
         left_window: int = 75,
         dropout: float = 0.0,
+        is_bidirectional: bool = False,
     ) -> None:
         super().__init__()
+        self.is_bidirectional = is_bidirectional
         self.conv2d1 = nn.Conv2d(1, downsample_hidden_size, kernel_size=3, stride=2)
         self.conv2d2 = nn.Conv2d(downsample_hidden_size, downsample_hidden_size, kernel_size=3, stride=2)
         self.conv2d3 = nn.Conv2d(downsample_hidden_size, downsample_hidden_size, kernel_size=3, stride=2)
@@ -333,6 +342,7 @@ class AudioTowerBackbone(nn.Module):
                     chunk_size=chunk_size,
                     left_window=left_window,
                     dropout=dropout,
+                    is_bidirectional=is_bidirectional,
                 )
                 for _ in range(num_layers)
             ]

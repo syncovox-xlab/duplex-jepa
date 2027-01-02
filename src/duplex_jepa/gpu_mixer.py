@@ -84,11 +84,52 @@ def synth_batch_rir(
 
 
 def scale_to_snr(target: torch.Tensor, interferer: torch.Tensor, snr_db: torch.Tensor) -> torch.Tensor:
-    """Scale interferer [B, T] to achieve per-sample SNR (dB) [B, 1] relative to target [B, T]."""
-    t_rms = target.pow(2).mean(dim=-1, keepdim=True).add(1e-8).sqrt()
-    i_rms = interferer.pow(2).mean(dim=-1, keepdim=True).add(1e-8).sqrt()
-    desired = t_rms / (10.0 ** (snr_db / 20.0))
-    return interferer * (desired / i_rms)
+    """Scale interferer [B, T] to achieve per-sample SNR (dB) [B, 1] relative to target [B, T].
+    When target is silent (pure-echo / non-speech negative sample), uses an independent 0.10 reference RMS.
+    """
+    t_rms = target.pow(2).mean(dim=-1, keepdim=True).add(1e-10).sqrt()
+    i_rms = interferer.pow(2).mean(dim=-1, keepdim=True).add(1e-10).sqrt()
+    ref_rms = torch.where(t_rms > 1e-3, t_rms, torch.full_like(t_rms, 0.10))
+    desired = ref_rms / (10.0 ** (snr_db / 20.0))
+    # Preserve zero interferers as exact zeros
+    gain = torch.where(i_rms > 1e-5, desired / i_rms, torch.zeros_like(i_rms))
+    return interferer * gain
+
+
+def gpu_telephony_8k_g711_plc(
+    wav: torch.Tensor,
+    prob: float = 0.25,
+    plc_rate: float = 0.02,
+    mu: int = 255,
+) -> torch.Tensor:
+    """Apply GPU-accelerated 8 kHz G.711 mu-law + 2% PLC telephony degradation to a random subset of the batch."""
+    b, t = wav.shape
+    if prob <= 0.0 or b == 0:
+        return wav
+    apply_mask = torch.rand(b, device=wav.device) < prob
+    if not apply_mask.any():
+        return wav
+    out = wav.clone()
+    sub = out[apply_mask]  # [Bs, T]
+    # 16k -> 8k anti-aliased downsample + 8k -> 16k linear upsample
+    sub_8k = F.avg_pool1d(sub.unsqueeze(1), kernel_size=2, stride=2).squeeze(1)
+    # 8-bit G.711 mu-law companding quantization
+    xc = sub_8k.clamp(-1.0, 1.0)
+    enc = torch.sign(xc) * torch.log1p(mu * xc.abs()) / math.log1p(mu)
+    q = torch.round((enc + 1.0) * 127.5) / 127.5 - 1.0
+    dec = torch.sign(q) * (1.0 / mu) * ((1.0 + mu) ** q.abs() - 1.0)
+    # 20ms frame packet loss concealment (160 samples @ 8 kHz)
+    frame_8k = 160
+    n_f = dec.size(1) // frame_8k
+    if n_f > 1 and plc_rate > 0.0:
+        dec_f = dec[:, : n_f * frame_8k].view(dec.size(0), n_f, frame_8k)
+        drop = (torch.rand(dec.size(0), n_f, 1, device=wav.device) < plc_rate)
+        # Simple PLC: attenuate dropped packets by 0.15x (or zero)
+        dec_f = torch.where(drop, dec_f * 0.15, dec_f)
+        dec = torch.cat([dec_f.reshape(dec.size(0), -1), dec[:, n_f * frame_8k :]], dim=-1)
+    up = F.interpolate(dec.unsqueeze(1), size=t, mode="linear", align_corners=False).squeeze(1)
+    out[apply_mask] = up.to(wav.dtype)
+    return out
 
 
 class CausalWhisperMelFrontend(nn.Module):
@@ -159,7 +200,8 @@ class GPUOnlineAcousticMixer(nn.Module):
         n_mels: int = 128,
         other_snr_range: tuple[float, float] = (0.0, 6.0),
         event_snr_range: tuple[float, float] = (3.0, 12.0),
-        echo_snr_range: tuple[float, float] = (2.0, 10.0),
+        echo_snr_range: tuple[float, float] = (-5.0, 8.0),
+        telephony_prob: float = 0.25,
     ) -> None:
         super().__init__()
         self.sr = sr
@@ -167,6 +209,7 @@ class GPUOnlineAcousticMixer(nn.Module):
         self.other_snr_range = other_snr_range
         self.event_snr_range = event_snr_range
         self.echo_snr_range = echo_snr_range
+        self.telephony_prob = telephony_prob
         self.mel_frontend = CausalWhisperMelFrontend(sr=sr, n_mels=n_mels)
 
     def wav_to_causal_mel(self, wav: torch.Tensor) -> torch.Tensor:
@@ -219,6 +262,7 @@ class GPUOnlineAcousticMixer(nn.Module):
         x_mic = t_rev + o_scaled + e_scaled + a_scaled
         peak = x_mic.abs().amax(dim=-1, keepdim=True).clamp(min=1.0)
         x_mic = 0.95 * x_mic / peak
+        x_mic = gpu_telephony_8k_g711_plc(x_mic, prob=self.telephony_prob)
 
         hop_80 = 1280
         n_80 = t // hop_80

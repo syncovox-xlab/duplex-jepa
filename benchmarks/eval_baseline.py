@@ -577,7 +577,7 @@ def evaluate_v02(
     t6a_outs = run_batched_clips(t6a, model, mel_fe, device, batch_size=16, decode_asr=False)
     t6b_outs = run_batched_clips(t6b, model, mel_fe, device, batch_size=16, decode_asr=False)
 
-    age_classes = ["teens", "twenties", "thirties", "fourties_plus"]
+    age_classes = sorted({r["age_group"] for r in t6a})
     gender_classes = ["male", "female"]
     zs_6a, gen_y, age_y, is_tr_6a, stabs_6a = [], [], [], [], []
     for r, f in zip(t6a, t6a_outs):
@@ -600,7 +600,7 @@ def evaluate_v02(
         fh, sh = zs[:mid].mean(dim=0), zs[mid:].mean(dim=0)
         deltas_6b.append(torch.cat([fh, sh, sh - fh, (sh - fh).abs()], dim=-1))
         shift_y.append(1 if r["has_emotion_shift"] else 0)
-        sess_ids.append(int(r["session_id"]))
+        sess_ids.append(int(r.get("fold_id", r.get("session_id", 0))))
 
     d6b_t = torch.stack(deltas_6b).to(device).float()
     sy_t = torch.tensor(shift_y, device=device).long()
@@ -641,7 +641,7 @@ def evaluate_v02(
                 zs6_t[tr6_m], gen_yt[tr6_m], zs6_t[va6_m], gen_yt[va6_m], 2, device
             ),
             "unseen_spk_age_4way_probe": train_eval_linear_probe(
-                zs6_t[tr6_m], age_yt[tr6_m], zs6_t[va6_m], age_yt[va6_m], 4, device
+                zs6_t[tr6_m], age_yt[tr6_m], zs6_t[va6_m], age_yt[va6_m], len(age_classes), device
             ),
         },
         "subtrack_6b_loso_emotion_trajectory": {

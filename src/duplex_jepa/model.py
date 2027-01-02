@@ -430,8 +430,19 @@ class EMATargetEncoder(nn.Module):
             p_ema.data.mul_(momentum).add_(p_stu.data, alpha=1.0 - momentum)
 
     @torch.no_grad()
-    def forward(self, mel_mic: torch.Tensor, mel_tts_ref: torch.Tensor | None = None) -> torch.Tensor:
-        out = self.ema_model.encode(mel_mic, mel_tts_ref=mel_tts_ref)
+    def forward(
+        self,
+        mel_mic: torch.Tensor,
+        mel_tts_ref: torch.Tensor | None = None,
+        e_spk: torch.Tensor | None = None,
+        spk_drop_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        out = self.ema_model.encode(
+            mel_mic,
+            mel_tts_ref=mel_tts_ref,
+            e_spk=e_spk,
+            spk_drop_mask=spk_drop_mask,
+        )
         zt = torch.nn.functional.layer_norm(out["z_target"].float(), (out["z_target"].size(-1),))
         ze = torch.nn.functional.layer_norm(out["z_events"].float(), (out["z_events"].size(-1),))
         return torch.cat([zt, ze], dim=-1)
